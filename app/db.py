@@ -137,6 +137,7 @@ class Database:
         self._build_lock = threading.Lock()
         self._refreshing = False
         self.soft_refresh_seconds = 10  # 60 while TMDB updates the whole library in the background
+        self._cont_cache: tuple | None = None
         self.always_fresh = False  # tests: wait for every change instead of serving the previous list
         self.wants_fresh = False  # set after YOUR change (an edit, "watched"): the next list waits for it a little
         self._refresh_done = threading.Event()
@@ -420,7 +421,7 @@ class Database:
             # manual = 1: your split is never undone by the automatic re-filing
             conn.execute("UPDATE media SET title_id = ?, manual = 1 WHERE title_id = ? AND chat_id = ?",
                          (new_id, title_id, chat_id))
-            conn.execute("DELETE FROM titles WHERE id NOT IN (SELECT DISTINCT title_id FROM media)")
+            conn.execute("DELETE FROM titles WHERE NOT EXISTS (SELECT 1 FROM media m WHERE m.title_id = titles.id)")
             conn.commit()
             self.version += 1
         return new_id
@@ -444,7 +445,7 @@ class Database:
         return self.q("SELECT * FROM media WHERE title_id NOT IN (SELECT id FROM titles)")
 
     def delete_empty_titles(self) -> None:
-        self.x("DELETE FROM titles WHERE id NOT IN (SELECT DISTINCT title_id FROM media)")
+        self.x("DELETE FROM titles WHERE NOT EXISTS (SELECT 1 FROM media m WHERE m.title_id = titles.id)")
 
     def titles_needing_tmdb(self) -> list[dict]:
         """Titles still without TMDB info; ones you watch and newest uploads first."""
@@ -934,6 +935,16 @@ class Database:
         return {"media": last, "position": 0, "state": "done"}
 
     def continue_watching(self, limit: int = 20) -> list[dict]:
+        """Remembered until something changes (it walks through every episode of each show you are in)."""
+        hit = self._cont_cache
+        if hit and hit[0] == (self.version, limit) and time.time() - hit[1] < 600:
+            return hit[2]
+        version = self.version
+        out = self._continue_watching(limit)
+        self._cont_cache = ((version, limit), time.time(), out)
+        return out
+
+    def _continue_watching(self, limit: int) -> list[dict]:
         rows = self.q(
             f"""SELECT m.title_id, MAX(p.updated_at) AS last
                FROM progress p JOIN media m ON m.id = p.media_id

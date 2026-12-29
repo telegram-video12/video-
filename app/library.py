@@ -151,7 +151,7 @@ def regroup_chat(db: Database, chat_id: int, corpus: list | None = None, force: 
                     (kind, name, new_key, normalize(name), year, time.time(), origin)).lastrowid
             conn.execute("UPDATE media SET title_id = ?, auto_norm = ?, season = COALESCE(?, season) WHERE id = ?",
                          (cache[key], norm, season, media_id))
-        conn.execute("DELETE FROM titles WHERE id NOT IN (SELECT DISTINCT title_id FROM media)")
+        conn.execute("DELETE FROM titles WHERE NOT EXISTS (SELECT 1 FROM media m WHERE m.title_id = titles.id)")
         conn.commit()
         db.version += 1
     log.info("chat %s: %d videos re-filed under clean names (%.1fs)", chat_id, len(moves), time.time() - started)

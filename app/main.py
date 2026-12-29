@@ -403,7 +403,7 @@ def create_app(settings: Settings | None = None, tg: TelegramService | None = No
                     "position": c["position"],
                     "state": c["state"],
                 }
-                for c in db.continue_watching()
+                for c in await asyncio.to_thread(db.continue_watching)  # off the main thread: the site keeps answering
             ]
         return ok(out)
 
