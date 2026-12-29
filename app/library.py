@@ -31,6 +31,87 @@ def chat_branding(chat: dict, db: Database | None = None) -> dict | None:
     return brand.combine(auto, phrases)
 
 
+# "Boruto 154.mp4": a name and a bare number. Usually a sequel movie ("אבא גנוב 2"), but when one group has many
+# of the same name with different numbers, they are the episodes of a series (an anime numbered 1..856).
+NUM_TAIL = re.compile(r"^(.*\S)\s+(\d{1,4})$")
+MIN_NUMBERED = 12  # this many different numbers of one name in a group = episodes, not movies
+HIGH_NUMBER = 30   # ...or any number this high (no movie has a part 30)
+
+
+def _num_tail(name: str) -> tuple[str, int] | None:
+    m = NUM_TAIL.match((name or "").strip())
+    if not m:
+        return None
+    n = int(m.group(2))
+    return None if 1900 <= n <= 2100 else (m.group(1), n)  # a year is not an episode
+
+
+def _norm_tail(norm: str) -> tuple[str, int] | None:
+    """The same for a name key, which has no spaces: "boruto154" -> ("boruto", 154)."""
+    m = re.match(r"^(.*\D)(\d{1,4})$", norm or "")
+    if not m or len(m.group(1)) < 2:
+        return None
+    n = int(m.group(2))
+    return None if 1900 <= n <= 2100 else (m.group(1), n)
+
+
+def chat_series_norms(db: Database, chat_id: int) -> set[str]:
+    """The series names already in this group (so "Boruto 155" joins "Boruto")."""
+    return {(r["norm_name"] or "").split("@")[0] for r in db.q(
+        "SELECT DISTINCT t.norm_name FROM media m JOIN titles t ON t.id = m.title_id "
+        "WHERE m.chat_id = ? AND t.kind = 'series'", (chat_id,))}
+
+
+def as_numbered_episode(info, series: set[str]) -> bool:
+    """A "name + number" movie whose name is a series of this group: make it that series' episode."""
+    if info.kind != "movie" or info.episode is not None or info.year:
+        return False
+    tail = _num_tail(info.name)
+    if not tail or (normalize(tail[0]) or tail[0]) not in series:
+        return False
+    info.kind, info.name, info.episode = "series", tail[0], tail[1]
+    info.season = info.season or 1
+    return True
+
+
+def join_numbered_episodes(db: Database, chat_id: int) -> int:
+    """Files of one group named "Boruto 1" ... "Boruto 154" that were filed as many movies: one series."""
+    rows = db.q("SELECT m.id, m.auto_norm, m.file_name, m.caption, m.season FROM media m "
+                "JOIN titles t ON t.id = m.title_id WHERE m.chat_id = ? AND t.kind = 'movie' AND m.manual = 0 "
+                "AND m.auto_norm IS NOT NULL", (chat_id,))
+    chat = db.get_chat(chat_id) or {}
+    branding = chat_branding(chat, db) if chat else None
+    groups: dict[str, list] = {}
+    for r in rows:
+        tail = _norm_tail(r["auto_norm"])
+        if not tail:
+            continue
+        if parse_media(r["caption"], r["file_name"], fallback_name=chat.get("title", ""), branding=branding).year:
+            continue  # "סרט 12 (2001)": a dated movie, not an episode
+        groups.setdefault(tail[0], []).append((r, tail[1]))
+    moved = 0
+    for base, items in groups.items():
+        numbers = {n for _, n in items}
+        if len(numbers) < MIN_NUMBERED and max(numbers) < HIGH_NUMBER:
+            continue  # a few numbered parts: sequel movies
+        first = items[0][0]
+        info = parse_media(first["caption"], first["file_name"], fallback_name=chat.get("title", ""), branding=branding)
+        tail = _num_tail(info.name)
+        name = tail[0] if tail else base
+        title_id = db.get_or_create_title("series", name, base, None, soft=True,
+                                          origin=media_origin(first["caption"], first["file_name"], chat))
+        with db._lock:
+            db.conn.executemany("UPDATE media SET title_id = ?, episode = ?, season = COALESCE(season, 1), "
+                                "auto_norm = ? WHERE id = ?", [(title_id, n, base, r["id"]) for r, n in items])
+            db.conn.commit()
+        db.version += 1
+        moved += len(items)
+        log.info("chat %s: %d numbered files joined into the series %s", chat_id, len(items), base)
+    if moved:
+        db.delete_empty_titles()
+    return moved
+
+
 def add_video(db: Database, v, chat: dict | str, min_duration: int = 0) -> bool:
     """Returns True when a new media row was created."""
     if min_duration:
@@ -46,6 +127,9 @@ def add_video(db: Database, v, chat: dict | str, min_duration: int = 0) -> bool:
     if "_branding" not in chat:  # the same for every video of this group: work it out once per scan
         chat["_branding"] = chat_branding(chat, db)
     info = parse_media(v.caption, v.file_name, fallback_name=chat.get("title", ""), branding=chat["_branding"])
+    if "_series" not in chat and chat.get("id") is not None:  # once per group per scan
+        chat["_series"] = chat_series_norms(db, chat["id"])
+    as_numbered_episode(info, chat.get("_series") or set())
     if info.kind == "series" and not info.season_explicit and chat.get("default_season"):
         info.season = chat["default_season"]
     norm = normalize(info.name) or info.name
@@ -119,6 +203,7 @@ def regroup_chat(db: Database, chat_id: int, corpus: list | None = None, force: 
     if new == old and not force:
         return 0
     started = time.time()
+    series = chat_series_norms(db, chat_id)
     # 1. work out the moves (slow part, no lock held so the site stays responsive)
     moves = []
     for r in rows:
@@ -128,20 +213,22 @@ def regroup_chat(db: Database, chat_id: int, corpus: list | None = None, force: 
         if r["auto_norm"] is not None and r["auto_norm"] != r["norm_name"] and r["tmdb_id"] is not None:
             continue  # TMDB merged it into an entry with another name: leave it there
         info = parse_media(r["caption"], r["file_name"], fallback, new)
+        as_numbered_episode(info, series)
         norm = normalize(info.name) or info.name
         origin = media_origin(r["caption"], r["file_name"], chat)
         base = (r["norm_name"] or "").split("@")[0]
         if info.kind != r["kind"] or norm != base or (origin and r["origin"] and origin != r["origin"]):
             # a season found in the name ("הישרדות 8 פרק 3") moves along with it
             season = info.season if info.kind == "series" and info.season_explicit else None
-            moves.append((r["id"], r["title_id"], info.kind, norm, info.name, info.year, season, origin))
+            numbered = info.episode if info.kind == "series" and r["kind"] == "movie" else None
+            moves.append((r["id"], r["title_id"], info.kind, norm, info.name, info.year, season, origin, numbered))
     if not moves:
         return 0
     # 2. apply them in one transaction
     cache: dict[tuple[str, str], int] = {}
     with db._lock:
         conn = db.conn
-        for media_id, _current, kind, norm, name, year, season, origin in moves:
+        for media_id, _current, kind, norm, name, year, season, origin, numbered in moves:
             key = (kind, norm, year, origin)
             if key not in cache:
                 tid, new_key = db.resolve_title(conn, kind, norm, year, origin)
@@ -149,8 +236,9 @@ def regroup_chat(db: Database, chat_id: int, corpus: list | None = None, force: 
                     "INSERT INTO titles (kind, name, norm_name, name_key, year, created_at, origin) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (kind, name, new_key, normalize(name), year, time.time(), origin)).lastrowid
-            conn.execute("UPDATE media SET title_id = ?, auto_norm = ?, season = COALESCE(?, season) WHERE id = ?",
-                         (cache[key], norm, season, media_id))
+            conn.execute("UPDATE media SET title_id = ?, auto_norm = ?, season = COALESCE(?, season), "
+                         "episode = COALESCE(?, episode) WHERE id = ?",
+                         (cache[key], norm, season, numbered, media_id))
         conn.execute("DELETE FROM titles WHERE NOT EXISTS (SELECT 1 FROM media m WHERE m.title_id = titles.id)")
         conn.commit()
         db.version += 1
@@ -415,6 +503,16 @@ def refresh_series_years(db: Database) -> None:
     db.set_pref("series_last_year", "1")
 
 
+def join_numbered_everywhere(db: Database) -> None:
+    """Once: groups whose episodes were filed as many movies ("Boruto 1" ... "Boruto 154") become series."""
+    if db.get_pref("numbered_eps") == "1":
+        return
+    n = sum(join_numbered_episodes(db, c["id"]) for c in db.chats())
+    if n:
+        log.info("%d numbered files joined into series", n)
+    db.set_pref("numbered_eps", "1")
+
+
 def refresh_made_in_israel(db: Database) -> None:
     """Once: everything matched on TMDB fetches its details again to learn where it was made ("ישראלי")."""
     if db.get_pref("made_in_il") == "1":
@@ -454,6 +552,7 @@ def regroup_all(db: Database, force: bool = False, only: set | None = None) -> i
     only: just these groups (the ones a scan found new videos in)."""
     corpus = _corpus(db)
     moved = sum(regroup_chat(db, c["id"], corpus, force) for c in db.chats() if only is None or c["id"] in only)
+    moved += sum(join_numbered_episodes(db, c["id"]) for c in db.chats() if only is None or c["id"] in only)
     moved += db.merge_by_name()
     moved += split_mixed_titles(db)
     moved += merge_similar_movies(db)

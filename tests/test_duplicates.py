@@ -255,3 +255,30 @@ def test_duplicates_are_worked_out_in_the_background(tmp_path):
     assert len(pairs) == 1
     db.set_pref("dup_dismissed", f'["{pairs[0]["key"]}"]')  # you dismissed it: worked out again at once
     assert possible_duplicates(db) == []
+
+
+def test_numbered_files_of_a_group_are_episodes(client):
+    import asyncio
+
+    login(client)
+    tg = client.app.state.tg
+    tg.messages = [(i, vm(i, "", name=f"Boruto {i}.mp4")) for i in range(1, 16)] + \
+                  [(100, vm(100, "", name="אבא גנוב 2.mp4", duration=5400)),
+                   (101, vm(101, "", name="אבא גנוב 3.mp4", duration=5400))]
+    scan(client)
+    lib = {t["name"]: t for t in client.get("/api/library?limit=100").json()["titles"]}
+    assert lib["Boruto"]["kind"] == "series" and lib["Boruto"]["media_count"] == 15
+    assert not any(n.startswith("Boruto ") for n in lib)
+    assert lib["אבא גנוב 2"]["kind"] == "movie" and lib["אבא גנוב 3"]["kind"] == "movie"  # sequels stay movies
+    eps = client.get(f"/api/titles/{lib['Boruto']['id']}").json()["media"]
+    assert sorted(m["episode"] for m in eps) == list(range(1, 16))
+    # the next episode joins the series right away
+    tg.messages.append((200, vm(200, "", name="Boruto 16.mp4")))
+    wait_scans(client)
+    asyncio.run(client.app.state.scanner.scan())
+    lib = {t["name"]: t for t in client.get("/api/library?limit=100").json()["titles"]}
+    assert lib["Boruto"]["media_count"] == 16 and "Boruto 16" not in lib
+    from app.library import regroup_all
+    regroup_all(client.app.state.db, True)  # re-filing everything (after an update) keeps them episodes
+    lib = {t["name"]: t for t in client.get("/api/library?limit=100").json()["titles"]}
+    assert lib["Boruto"]["media_count"] == 16 and not any(n.startswith("Boruto ") for n in lib)

@@ -1443,6 +1443,9 @@ def create_app(settings: Settings | None = None, tg: TelegramService | None = No
                 for f in (settings.data_dir / "thumbs").glob("*.none"):
                     f.unlink(missing_ok=True)
                 db.set_pref("thumbs_retry", "1")
+            from .library import join_numbered_everywhere
+
+            await asyncio.to_thread(join_numbered_everywhere, db)
             await asyncio.to_thread(merge_similar_movies, db)
             from .library import split_mixed_titles
 
