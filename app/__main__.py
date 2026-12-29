@@ -22,6 +22,13 @@ def lan_address() -> str | None:
         return None
 
 
+def port_in_use(port: int) -> bool:
+    """Something (an earlier copy of the site) already answers on this port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "8000") or 8000)
     # HOST=0.0.0.0: other devices on the Wi-Fi may open the site (the computer).
@@ -31,6 +38,10 @@ if __name__ == "__main__":
     if not os.getenv("HOST"):
         os.environ["LOCAL_ONLY"] = "1"
     url = f"http://localhost:{port}"
+    if port_in_use(port):  # the site is already running (e.g. from before, in the background)
+        print(f"\n  *** The site is ALREADY running. Just open in the browser: {url}")
+        print("  To restart it, type:   pkill -f 'python -m app'   and then:   tv\n")
+        raise SystemExit(0)
     print(f"\n  *** The site is running! Open in the browser: {url}")
     if lan_address():
         if os.getenv("LOCAL_ONLY") == "1":
